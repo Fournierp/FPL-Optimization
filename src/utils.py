@@ -20,14 +20,14 @@ def load_team_id() -> dict | None:
     return None
 
 
-def get_team(team_id: int, gameweek: int) -> tuple[list[int], int]:
+def get_team(team_id: int, gameweek: int) -> tuple[list[int], float]:
     team_picks = fetch_team_picks(team_id, gameweek)
 
     # Scrape GW before FH to get the team from GW prior
     if team_picks['active_chip'] == 'freehit':
         team_picks = fetch_team_picks(team_id, gameweek - 1)
-    # Adjust the player id with fplreview indices
-    return [i['element'] for i in team_picks['picks']], team_picks['entry_history']['bank']
+    # The FPL API gives the bank in tenths of a million, while the projections' prices are in millions
+    return [i['element'] for i in team_picks['picks']], team_picks['entry_history']['bank'] / 10
 
 
 def randomize(seed: int, projection_df: pd.DataFrame, start: int) -> pd.DataFrame:
@@ -251,7 +251,7 @@ def pretty_print(  # noqa: C901, PLR0912, PLR0913, PLR0915
             .sort_values(by=['Start', 'Bench'], ascending=[False, True])
         )
 
-        print(f'xPts: {xpts_val:.2f} - Hits: {hits_val}' + chip + av + f' - ITB: {in_the_bank[w].get_value() / 10:.1f}')
+        print(f'xPts: {xpts_val:.2f} - Hits: {hits_val}' + chip + av + f' - ITB: {in_the_bank[w].get_value():.1f}')
         print(' ____ ')
 
     df = df.sort_values(by=['Position'], key=lambda x: x.map({'G': 0, 'D': 1, 'M': 2, 'F': 3})).sort_values(
