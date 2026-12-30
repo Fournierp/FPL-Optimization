@@ -23,6 +23,9 @@ MAX_NUMBER_MIDFIELDERS = 5
 MAX_NUMBER_FORWARDS = 3
 MAX_NUMBER_PLAYERS_PER_TEAM = 3
 MIN_FORMATION = {'GK': 1, 'DF': 3, 'MD': 2, 'FW': 1}
+MAX_FREE_TRANSFERS = 5
+# Every chip can be played once before this gameweek and once from it on
+CHIP_RESET_GAMEWEEK = 20
 
 
 class TeamOptimization:
@@ -65,7 +68,7 @@ class TeamOptimization:
 
         else:
             self.initial_team, self.bank = [0 for i in range(15)], 100
-            (self.freehit_used, self.wildcard_used, self.bboost_used, self.threexc_used) = 0, 0, 0, 0
+            (self.freehit_used, self.wildcard_used, self.bboost_used, self.threexc_used) = [], [], [], []
 
             self.period = min(self.horizon, len([col for col in self.data.columns if 'GW' in col]))
             (self.rolling_transfer, self.transfer) = 0, 0
@@ -112,6 +115,68 @@ class TeamOptimization:
     def random_noise(self, seed: int | None) -> None:
         self.data = randomize(seed, self.data, self.start)
 
+    @staticmethod
+    def _is_chip_used(gameweeks_used: list[int], gameweek: int) -> bool:
+        # Whether the chip was already played in the same half of the season
+        return any((used >= CHIP_RESET_GAMEWEEK) == (gameweek >= CHIP_RESET_GAMEWEEK) for used in gameweeks_used)
+
+    def _add_chip_limits(self) -> None:
+        # The chips must not be used more than once per half of the season
+        triple = {w: so.expr_sum(self.triple[p, w] for p in self.players) for w in self.gameweeks}
+        chips = [
+            ('tc_once', triple, self.threexc_used),
+            ('bb_once', self.bboost, self.bboost_used),
+            ('fh_once', self.freehit, self.freehit_used),
+            ('wc_once', self.wildcard, self.wildcard_used),
+        ]
+        halves = [
+            [w for w in self.gameweeks if w < CHIP_RESET_GAMEWEEK],
+            [w for w in self.gameweeks if w >= CHIP_RESET_GAMEWEEK],
+        ]
+        for name, chip, used in chips:
+            for i, half in enumerate(halves):
+                if half:
+                    self.model.add_constraint(
+                        so.expr_sum(chip[w] for w in half) <= int(not self._is_chip_used(used, half[0])),
+                        name=f'{name}_{i + 1}',
+                    )
+
+    def _add_free_transfer_rules(self) -> None:
+        # The transfers not used are saved, plus one for the next gameweek
+        self.model.add_constraints(
+            (
+                15 * self.wildcard[w]
+                + self.free_transfers[w]
+                - so.expr_sum(self.buy[p, w] for p in self.players)
+                + 1
+                + self.hits[w]
+                >= self.free_transfers[w + 1]
+                for w in self.gameweeks
+            ),
+            name='rolling_ft_rel',
+        )
+        # A wildcard or a free hit keeps the saved transfers without adding one
+        self.model.add_constraints(
+            (
+                self.free_transfers[w + 1]
+                <= self.free_transfers[w] + MAX_FREE_TRANSFERS * (1 - self.wildcard[w] - self.freehit[w])
+                for w in self.gameweeks
+            ),
+            name='ft_after_chip',
+        )
+        # Hits are only taken once no free transfer is left, so that a single
+        # one is available in the next gameweek
+        self.hit_taken = self.model.add_variables(self.gameweeks, name='hit_taken', vartype=so.binary)
+        self.model.add_constraints((self.hits[w] <= 15 * self.hit_taken[w] for w in self.gameweeks), name='4.42')
+        self.model.add_constraints((self.free_transfers[w + 1] >= 1 for w in self.gameweeks), name='min_ft')
+        self.model.add_constraints(
+            (
+                self.free_transfers[w + 1] <= MAX_FREE_TRANSFERS - (MAX_FREE_TRANSFERS - 1) * self.hit_taken[w]
+                for w in self.gameweeks
+            ),
+            name='max_ft',
+        )
+
     def build_model(self, params: dict) -> None:  # noqa: C901, PLR0912, PLR0915
         model_name = params.get('model_name', 'vanilla')
         freehit_gw = params.get('freehit_gw', -1)
@@ -139,16 +204,16 @@ class TeamOptimization:
             raise ValueError(gw_out_of_horizon_msg)
 
         freehit_used_msg = 'Freehit chip was already used.'
-        if self.freehit_used and freehit_gw >= 0:
+        if freehit_gw >= 0 and self._is_chip_used(self.freehit_used, self.start + freehit_gw):
             raise ValueError(freehit_used_msg)
         wildcard_used_msg = 'Wildcard chip was already used.'
-        if self.wildcard_used and wildcard_gw >= 0:
+        if wildcard_gw >= 0 and self._is_chip_used(self.wildcard_used, self.start + wildcard_gw):
             raise ValueError(wildcard_used_msg)
         bboost_used_msg = 'Bench boost chip was already used.'
-        if self.bboost_used and bboost_gw >= 0:
+        if bboost_gw >= 0 and self._is_chip_used(self.bboost_used, self.start + bboost_gw):
             raise ValueError(bboost_used_msg)
         threexc_used_msg = 'Tripple captain chip was already used.'
-        if self.threexc_used and threexc_gw >= 0:
+        if threexc_gw >= 0 and self._is_chip_used(self.threexc_used, self.start + threexc_gw):
             raise ValueError(threexc_used_msg)
 
         # Model
@@ -241,20 +306,7 @@ class TeamOptimization:
 
         # Constraints
         # Chips
-        # The chips must not be used more than once
-        self.model.add_constraint(
-            so.expr_sum(self.triple[p, w] for p in self.players for w in self.gameweeks) <= int(not self.threexc_used),
-            name='tc_once',
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.bboost[w] for w in self.gameweeks) <= int(not self.bboost_used), name='bb_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.freehit[w] for w in self.gameweeks) <= int(not self.freehit_used), name='fh_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.wildcard[w] for w in self.gameweeks) <= int(not self.wildcard_used), name='wc_once'
-        )
+        self._add_chip_limits()
 
         # The chips must not be used on the same GW
         self.model.add_constraints(
@@ -601,31 +653,7 @@ class TeamOptimization:
         )
 
         # Transfers
-        # The rolling transfer must be equal to the number of free
-        # transfers not used (+ 1)
-        self.model.add_constraints(
-            (
-                15 * self.wildcard[w]
-                + self.free_transfers[w]
-                - so.expr_sum(self.buy[p, w] for p in self.players)
-                + 1
-                + self.hits[w]
-                >= self.free_transfers[w + 1]
-                for w in self.gameweeks
-            ),
-            name='rolling_ft_rel',
-        )
-        # The hits value is zero only when the number of FT is 2
-        self.model.add_constraints(
-            (10000 * (2 - self.free_transfers[w + 1]) >= self.hits[w] for w in self.gameweeks), name='4.42'
-        )
-        # The minimum number of FT is 1
-        self.model.add_constraints((self.free_transfers[w + 1] >= 1 for w in self.gameweeks), name='min_ft')
-        # The maximum number of FT is 2 on regular GWs
-        self.model.add_constraints(
-            (self.free_transfers[w + 1] <= 2 - self.wildcard[w] - self.freehit[w] for w in self.gameweeks),
-            name='max_ft',
-        )
+        self._add_free_transfer_rules()
 
     def differential_model(self, nb_differentials: int = 3, threshold: int = 10, target: str = 'Top_100K') -> None:
         self.data['Differential'] = np.where(self.data[target] < threshold, 1, 0)
@@ -727,8 +755,8 @@ class TeamOptimization:
             if not (gw > self.start and gw <= self.start + self.horizon):
                 raise ValueError(gw_not_exist_msg)
             # Force rolling free transfer
-            max_rolled_free_transfers = 2
-            self.model.add_constraint(self.free_transfers[gw] == max_rolled_free_transfers, name=f'force_roll_{gw}')
+            min_rolled_free_transfers = 2
+            self.model.add_constraint(self.free_transfers[gw] >= min_rolled_free_transfers, name=f'force_roll_{gw}')
 
     def automated_chips_model(self, params: dict) -> None:  # noqa: PLR0915
         # Extract parameters with defaults
@@ -872,20 +900,7 @@ class TeamOptimization:
 
         # Constraints
         # Chips
-        # The chips must not be used more than once
-        self.model.add_constraint(
-            so.expr_sum(self.triple[p, w] for p in self.players for w in self.gameweeks) <= int(not self.threexc_used),
-            name='tc_once',
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.bboost[w] for w in self.gameweeks) <= int(not self.bboost_used), name='bb_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.freehit[w] for w in self.gameweeks) <= int(not self.freehit_used), name='fh_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.wildcard[w] for w in self.gameweeks) <= int(not self.wildcard_used), name='wc_once'
-        )
+        self._add_chip_limits()
 
         # The chips must not be used on the same GW
         self.model.add_constraints(
@@ -1204,31 +1219,7 @@ class TeamOptimization:
         )
 
         # Transfers
-        # The rolling transfer must be equal to the number of free
-        # transfers not used (+ 1)
-        self.model.add_constraints(
-            (
-                15 * self.wildcard[w]
-                + self.free_transfers[w]
-                - so.expr_sum(self.buy[p, w] for p in self.players)
-                + 1
-                + self.hits[w]
-                >= self.free_transfers[w + 1]
-                for w in self.gameweeks
-            ),
-            name='rolling_ft_rel',
-        )
-        # The hits value is zero only when the number of FT is 2
-        self.model.add_constraints(
-            (10000 * (2 - self.free_transfers[w + 1]) >= self.hits[w] for w in self.gameweeks), name='4.42'
-        )
-        # The minimum number of FT is 1
-        self.model.add_constraints((self.free_transfers[w + 1] >= 1 for w in self.gameweeks), name='min_ft')
-        # The maximum number of FT is 2 on regular GWs
-        self.model.add_constraints(
-            (self.free_transfers[w + 1] <= 2 - self.wildcard[w] - self.freehit[w] for w in self.gameweeks),
-            name='max_ft',
-        )
+        self._add_free_transfer_rules()
 
     def advanced_wildcard(self, params: dict) -> tuple:  # noqa: C901, PLR0912, PLR0915
         freehit_gw = params.get('freehit_gw', -1)
@@ -1252,14 +1243,17 @@ class TeamOptimization:
         if threexc_gw >= self.horizon:
             raise ValueError(gw_out_of_horizon_msg)
 
+        wildcard_used_msg = 'Wildcard chip was already used.'
+        if self._is_chip_used(self.wildcard_used, self.start):
+            raise ValueError(wildcard_used_msg)
         freehit_used_msg = 'Freehit chip was already used.'
-        if self.freehit_used and freehit_gw >= 0:
+        if freehit_gw >= 0 and self._is_chip_used(self.freehit_used, self.start + freehit_gw):
             raise ValueError(freehit_used_msg)
         bboost_used_msg = 'Bench boost chip was already used.'
-        if self.bboost_used and bboost_gw >= 0:
+        if bboost_gw >= 0 and self._is_chip_used(self.bboost_used, self.start + bboost_gw):
             raise ValueError(bboost_used_msg)
         threexc_used_msg = 'Tripple captain chip was already used.'
-        if self.threexc_used and threexc_gw >= 0:
+        if threexc_gw >= 0 and self._is_chip_used(self.threexc_used, self.start + threexc_gw):
             raise ValueError(threexc_used_msg)
 
         # Longterm Model
@@ -1344,20 +1338,7 @@ class TeamOptimization:
 
         # Constraints
         # Chips
-        # The chips must not be used more than once
-        self.model.add_constraint(
-            so.expr_sum(self.triple[p, w] for p in self.players for w in self.gameweeks) <= int(not self.threexc_used),
-            name='tc_once',
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.bboost[w] for w in self.gameweeks) <= int(not self.bboost_used), name='bb_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.freehit[w] for w in self.gameweeks) <= int(not self.freehit_used), name='fh_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.wildcard[w] for w in self.gameweeks) <= int(not self.wildcard_used), name='wc_once'
-        )
+        self._add_chip_limits()
 
         # The chips must not be used on the same GW
         self.model.add_constraints(
@@ -1698,31 +1679,7 @@ class TeamOptimization:
         )
 
         # Transfers
-        # The rolling transfer must be equal to the number of free
-        # transfers not used (+ 1)
-        self.model.add_constraints(
-            (
-                15 * self.wildcard[w]
-                + self.free_transfers[w]
-                - so.expr_sum(self.buy[p, w] for p in self.players)
-                + 1
-                + self.hits[w]
-                >= self.free_transfers[w + 1]
-                for w in self.gameweeks
-            ),
-            name='rolling_ft_rel',
-        )
-        # The hits value is zero only when the number of FT is 2
-        self.model.add_constraints(
-            (10000 * (2 - self.free_transfers[w + 1]) >= self.hits[w] for w in self.gameweeks), name='4.42'
-        )
-        # The minimum number of FT is 1
-        self.model.add_constraints((self.free_transfers[w + 1] >= 1 for w in self.gameweeks), name='min_ft')
-        # The maximum number of FT is 2 on regular GWs
-        self.model.add_constraints(
-            (self.free_transfers[w + 1] <= 2 - self.wildcard[w] - self.freehit[w] for w in self.gameweeks),
-            name='max_ft',
-        )
+        self._add_free_transfer_rules()
 
         # Enforce longterm planning by having no transfer past WC GW
         # NOTE: This messes up Rolling transfer logic but it matters not
@@ -1873,20 +1830,7 @@ class TeamOptimization:
 
         # Constraints
         # Chips
-        # The chips must not be used more than once
-        self.model.add_constraint(
-            so.expr_sum(self.triple[p, w] for p in self.players for w in self.gameweeks) <= int(not self.threexc_used),
-            name='tc_once',
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.bboost[w] for w in self.gameweeks) <= int(not self.bboost_used), name='bb_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.freehit[w] for w in self.gameweeks) <= int(not self.freehit_used), name='fh_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.wildcard[w] for w in self.gameweeks) <= int(not self.wildcard_used), name='wc_once'
-        )
+        self._add_chip_limits()
 
         # The chips must not be used on the same GW
         self.model.add_constraints(
@@ -2227,31 +2171,7 @@ class TeamOptimization:
         )
 
         # Transfers
-        # The rolling transfer must be equal to the number of free
-        # transfers not used (+ 1)
-        self.model.add_constraints(
-            (
-                15 * self.wildcard[w]
-                + self.free_transfers[w]
-                - so.expr_sum(self.buy[p, w] for p in self.players)
-                + 1
-                + self.hits[w]
-                >= self.free_transfers[w + 1]
-                for w in self.gameweeks
-            ),
-            name='rolling_ft_rel',
-        )
-        # The hits value is zero only when the number of FT is 2
-        self.model.add_constraints(
-            (10000 * (2 - self.free_transfers[w + 1]) >= self.hits[w] for w in self.gameweeks), name='4.42'
-        )
-        # The minimum number of FT is 1
-        self.model.add_constraints((self.free_transfers[w + 1] >= 1 for w in self.gameweeks), name='min_ft')
-        # The maximum number of FT is 2 on regular GWs
-        self.model.add_constraints(
-            (self.free_transfers[w + 1] <= 2 - self.wildcard[w] - self.freehit[w] for w in self.gameweeks),
-            name='max_ft',
-        )
+        self._add_free_transfer_rules()
 
         # Enforce medium term planning by having 1 transfer past WC GW
         self.model.add_constraints((self.hits[w] <= 0 for w in self.gameweeks), name='hits_max')
@@ -2398,20 +2318,7 @@ class TeamOptimization:
 
         # Constraints
         # Chips
-        # The chips must not be used more than once
-        self.model.add_constraint(
-            so.expr_sum(self.triple[p, w] for p in self.players for w in self.gameweeks) <= int(not self.threexc_used),
-            name='tc_once',
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.bboost[w] for w in self.gameweeks) <= int(not self.bboost_used), name='bb_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.freehit[w] for w in self.gameweeks) <= int(not self.freehit_used), name='fh_once'
-        )
-        self.model.add_constraint(
-            so.expr_sum(self.wildcard[w] for w in self.gameweeks) <= int(not self.wildcard_used), name='wc_once'
-        )
+        self._add_chip_limits()
 
         # The chips must not be used on the same GW
         self.model.add_constraints(
@@ -2752,31 +2659,7 @@ class TeamOptimization:
         )
 
         # Transfers
-        # The rolling transfer must be equal to the number of free
-        # transfers not used (+ 1)
-        self.model.add_constraints(
-            (
-                15 * self.wildcard[w]
-                + self.free_transfers[w]
-                - so.expr_sum(self.buy[p, w] for p in self.players)
-                + 1
-                + self.hits[w]
-                >= self.free_transfers[w + 1]
-                for w in self.gameweeks
-            ),
-            name='rolling_ft_rel',
-        )
-        # The hits value is zero only when the number of FT is 2
-        self.model.add_constraints(
-            (10000 * (2 - self.free_transfers[w + 1]) >= self.hits[w] for w in self.gameweeks), name='4.42'
-        )
-        # The minimum number of FT is 1
-        self.model.add_constraints((self.free_transfers[w + 1] >= 1 for w in self.gameweeks), name='min_ft')
-        # The maximum number of FT is 2 on regular GWs
-        self.model.add_constraints(
-            (self.free_transfers[w + 1] <= 2 - self.wildcard[w] - self.freehit[w] for w in self.gameweeks),
-            name='max_ft',
-        )
+        self._add_free_transfer_rules()
 
         # Solve
         self.model.export_mps(filename=f'tmp/{model_name}.mps')

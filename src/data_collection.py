@@ -79,6 +79,11 @@ def fetch_team_picks(team_id: int, gameweek: int) -> dict:
     return picks_res
 
 
+def fetch_team_history(team_id: int) -> dict:
+    history_url = f'{FPL_API_URL}entry/{team_id}/history/'
+    return requests.get(history_url, timeout=10).json()
+
+
 def _fetch_transfer_history(team_id: int) -> list[dict]:
     transfers_url = f'{FPL_API_URL}entry/{team_id}/transfers/'
     return requests.get(transfers_url, timeout=10).json()

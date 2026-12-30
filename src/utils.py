@@ -9,7 +9,13 @@ import pandas as pd
 import sasoptpy as so
 from matplotlib import patches
 
-from src.data_collection import fetch_bootstrap_data, fetch_team_picks, get_fpl_players, get_my_team_prices
+from src.data_collection import (
+    fetch_bootstrap_data,
+    fetch_team_history,
+    fetch_team_picks,
+    get_fpl_players,
+    get_my_team_prices,
+)
 
 
 def load_team_id() -> dict | None:
@@ -46,62 +52,32 @@ def randomize(seed: int, projection_df: pd.DataFrame, start: int) -> pd.DataFram
     return projection_df
 
 
-def get_transfer_history(team_id: int, last_gameweek: int) -> list[int]:
-    transfers = []
-    # Reversing GW history until a chip is played or 5+ transfers were made
-    for gameweek in range(last_gameweek, 0, -1):
-        team_picks = fetch_team_picks(team_id, gameweek)
-        transfer = team_picks['entry_history']['event_transfers']
-        chip = team_picks['active_chip']
-
-        if chip is not None and chip not in {'3xc', 'bboost'}:
-            transfer = 5
-        transfers.append(transfer)
-        max_transfers_to_consider_for_reset = 4
-        if transfer > max_transfers_to_consider_for_reset:
-            break
-
-    return transfers
-
-
 def get_rolling(team_id: int, last_gameweek: int) -> tuple[int, int]:
-    transfers = get_transfer_history(team_id, last_gameweek)
+    # Free transfers saved for the next gameweek, on top of the one it adds
+    history = fetch_team_history(team_id)
+    chips = {chip['event']: chip['name'] for chip in history['chips']}
+    gameweeks = [gw for gw in history['current'] if gw['event'] <= last_gameweek]
 
-    # Start from gw where last chip used or when hits were taken
-    # Reset FT count
-    rolling = 0
-    for transfer in reversed(transfers):
-        # Transfer logic
-        rolling = min(max(rolling + 1 - transfer, 0), 5)
+    max_free_transfers = 5
+    free_transfers = 1
+    # Transfers are unlimited in the first gameweek, which leaves one for the next
+    for gameweek in gameweeks[1:]:
+        # A wildcard or a free hit keeps the saved transfers without adding one
+        if chips.get(gameweek['event']) in {'wildcard', 'freehit'}:
+            continue
+        free_transfers = min(max(free_transfers - gameweek['event_transfers'], 0) + 1, max_free_transfers)
 
-    return rolling, transfers[0]
+    return free_transfers - 1, gameweeks[-1]['event_transfers']
 
 
-def get_chips(team_id: int, last_gameweek: int) -> tuple[int, int, int, int]:
-    freehit, wildcard, bboost, threexc = 0, 0, 0, 0
+def get_chips(team_id: int, last_gameweek: int) -> tuple[list[int], list[int], list[int], list[int]]:
+    # Gameweeks in which each chip was played
+    played = {'freehit': [], 'wildcard': [], 'bboost': [], '3xc': []}
+    for chip in fetch_team_history(team_id)['chips']:
+        if chip['event'] <= last_gameweek and chip['name'] in played:
+            played[chip['name']].append(chip['event'])
 
-    for gameweek in range(last_gameweek, 0, -1):
-        team_picks = fetch_team_picks(team_id, gameweek)
-        chip = team_picks['active_chip']
-
-        if chip == '3xc':
-            threexc = gameweek
-        if chip == 'bboost':
-            bboost = gameweek
-        if chip == 'wildcard':
-            wildcard = gameweek
-        if chip == 'freehit':
-            freehit = gameweek
-
-    # Handle the WC reset at GW 20
-    reset_gameweek = 20
-    if last_gameweek >= reset_gameweek:
-        wildcard = 0 if wildcard <= reset_gameweek else wildcard
-        freehit = 0 if freehit <= reset_gameweek else freehit
-        threexc = 0 if threexc <= reset_gameweek else threexc
-        bboost = 0 if bboost <= reset_gameweek else bboost
-
-    return freehit, wildcard, bboost, threexc
+    return played['freehit'], played['wildcard'], played['bboost'], played['3xc']
 
 
 def get_next_gameweek() -> int | None:
