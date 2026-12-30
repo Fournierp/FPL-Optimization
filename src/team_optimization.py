@@ -1,8 +1,7 @@
 import json
 import logging
-import os
+import subprocess
 from pathlib import Path
-from subprocess import DEVNULL, Popen
 
 import numpy as np
 import pandas as pd
@@ -1690,10 +1689,7 @@ class TeamOptimization:
 
         # Solve
         self.model.export_mps(filename=f'tmp/{model_name}.mps')
-        command = f'cbc tmp/{model_name}.mps solve solu ' + f'tmp/{model_name}_solution.txt'
-
-        process = Popen(command, shell=True, stdout=DEVNULL)  # noqa: S602
-        process.wait()
+        self._run_solver(f'tmp/{model_name}.mps solve', f'tmp/{model_name}_solution.txt')
 
         # Reset variables for next passes
         for v in self.model.get_variables():
@@ -2178,10 +2174,7 @@ class TeamOptimization:
 
         # Solve
         self.model.export_mps(filename=f'tmp/{model_name}.mps')
-        command = f'cbc tmp/{model_name}.mps solve solu ' + f'tmp/{model_name}_solution.txt'
-
-        process = Popen(command, shell=True, stdout=DEVNULL)  # noqa: S602
-        process.wait()
+        self._run_solver(f'tmp/{model_name}.mps solve', f'tmp/{model_name}_solution.txt')
 
         # Reset variables for next passes
         for v in self.model.get_variables():
@@ -2663,10 +2656,7 @@ class TeamOptimization:
 
         # Solve
         self.model.export_mps(filename=f'tmp/{model_name}.mps')
-        command = f'cbc tmp/{model_name}.mps solve solu ' + f'tmp/{model_name}_solution.txt'
-
-        process = Popen(command, shell=True, stdout=DEVNULL)  # noqa: S602
-        process.wait()
+        self._run_solver(f'tmp/{model_name}.mps solve', f'tmp/{model_name}_solution.txt')
 
         # Reset variables for next passes
         for v in self.model.get_variables():
@@ -2703,35 +2693,40 @@ class TeamOptimization:
             nb_suboptimal=model_name,
         )
 
+    @staticmethod
+    def _run_solver(arguments: str, solution_file: str, log: bool = False) -> None:
+        # A solution left from an earlier run must not be taken for this one
+        solution = Path(solution_file)
+        solution.unlink(missing_ok=True)
+
+        process = subprocess.run(  # noqa: S602
+            f'cbc {arguments} solu {solution_file}', shell=True, check=False, stdout=None if log else subprocess.DEVNULL
+        )
+        if process.returncode != 0 or not solution.exists():
+            solver_failed_msg = (
+                f'The CBC solver did not run (exit code {process.returncode}), so there is no plan. '
+                'Check it with "cbc -quit" in a terminal. The README explains how to install it.'
+            )
+            raise RuntimeError(solver_failed_msg)
+
+        with solution.open('r') as f:
+            status = f.readline().strip()
+        if 'infeasible' in status.lower() or 'no integer solution' in status.lower():
+            no_plan_msg = f'No plan meets all the constraints. The solver stopped with: {status}'
+            raise RuntimeError(no_plan_msg)
+
     def solve(self, model_name: str, log: bool = False, i: int = 0, time_lim: int = 0) -> dict:
         self.model.export_mps(filename=f'tmp/{model_name}.mps')
         if time_lim == 0:
-            command = f'cbc tmp/{model_name}.mps cost column solve solu ' + f'tmp/{model_name}_solution.txt'
-            if log:
-                os.system(command)  # noqa: S605
-            else:
-                process = Popen(command, shell=True, stdout=DEVNULL)  # noqa: S602
-                process.wait()
-
+            self._run_solver(f'tmp/{model_name}.mps cost column solve', f'tmp/{model_name}_solution.txt', log=log)
         else:
-            command = (
-                f'cbc tmp/{model_name}.mps cost column ratio 1 solve solu ' + f'tmp/{model_name}_solution_feasible.txt'
+            feasible_solution = f'tmp/{model_name}_solution_feasible.txt'
+            self._run_solver(f'tmp/{model_name}.mps cost column ratio 1 solve', feasible_solution, log=log)
+            self._run_solver(
+                f'tmp/{model_name}.mps mips {feasible_solution} cost column sec {time_lim} solve',
+                f'tmp/{model_name}_solution.txt',
+                log=log,
             )
-            if log:
-                os.system(command)  # noqa: S605
-            else:
-                process = Popen(command, shell=True, stdout=DEVNULL)  # noqa: S602
-                process.wait()
-
-            command = (
-                f'cbc tmp/{model_name}.mps mips tmp/{model_name}_solution_feasible.txt '
-                f'cost column sec {time_lim} solve solu tmp/{model_name}_solution.txt'
-            )
-            if log:
-                os.system(command)  # noqa: S605
-            else:
-                process = Popen(command, shell=True, stdout=DEVNULL)  # noqa: S602
-                process.wait()
 
         # Reset variables for next passes
         for v in self.model.get_variables():

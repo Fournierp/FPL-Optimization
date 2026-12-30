@@ -46,7 +46,7 @@ cbc -quit
 
 `brew untap` lists everything installed from that source and asks before uninstalling it.
 
-In the app, a solver that doesn't start shows up as `AttributeError: 'NoneType' object has no attribute 'set_value'`. The real error is a few lines above it in the terminal.
+In the app, a solver that doesn't start shows up as `The CBC solver did not run`. The reason is a few lines above it in the terminal.
 
 ## Usage Example
 
