@@ -37,6 +37,17 @@ def get_fpl_players() -> pd.DataFrame:
     return pd.DataFrame(player_data)
 
 
+def get_season_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    # Players (indexed by id), teams and fixtures of the current season
+    data = fetch_bootstrap_data()
+    players = pd.DataFrame(data['elements'])[['id', 'first_name', 'second_name', 'photo', 'team', 'element_type']]
+    players['Position'] = players['element_type'].map({1: 'GK', 2: 'DF', 3: 'MD', 4: 'FW'})
+    teams = pd.DataFrame(data['teams'])[['id', 'short_name']]
+    fixtures = pd.DataFrame(requests.get(f'{FPL_API_URL}fixtures/', timeout=10).json())[['event', 'team_h', 'team_a']]
+
+    return players.set_index('id'), teams, fixtures
+
+
 def get_my_team_prices(team_id: int, gameweek: int) -> dict[int, dict[str, float]]:
     picks_res = fetch_team_picks(team_id, gameweek)
     transfers = _fetch_transfer_history(team_id)
@@ -79,6 +90,11 @@ def fetch_team_picks(team_id: int, gameweek: int) -> dict:
     return picks_res
 
 
+def fetch_team_history(team_id: int) -> dict:
+    history_url = f'{FPL_API_URL}entry/{team_id}/history/'
+    return requests.get(history_url, timeout=10).json()
+
+
 def _fetch_transfer_history(team_id: int) -> list[dict]:
     transfers_url = f'{FPL_API_URL}entry/{team_id}/transfers/'
     return requests.get(transfers_url, timeout=10).json()
@@ -94,4 +110,3 @@ def _calculate_selling_price(purchase_price: int, current_price: int) -> int:
     if price_rise > 0:
         return purchase_price + (price_rise // 2)
     return current_price
-

@@ -1,15 +1,17 @@
-import contextlib
+import io
 import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 from highlight_text import fig_text
 from matplotlib import patches
 from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 
+from src.data_collection import get_season_data
 from src.pages.select_chips import get_chip_parameters
 from src.pages.vanilla import PROJECTIONS_PATH, get_basic_parameters
 from src.team_optimization import TeamOptimization
@@ -27,17 +29,13 @@ def get_analysis_parameters() -> dict:
     return {'repeats': repeats, 'iterations': iterations}
 
 
-def load_analysis_data(season: int) -> tuple:
-    player_names = pd.read_csv(
-        f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/player_idlist.csv'
-    ).set_index('id')
-
+def load_analysis_data() -> tuple:
     with Path('tmp/hashes.json').open('r') as f:
         hashes = json.load(f)
 
     df = pd.read_csv('tmp/podium.csv')
 
-    return player_names, hashes, df
+    return hashes, df
 
 
 def process_results_dataframe(df: pd.DataFrame, hashes: dict, iterations: int) -> tuple:
@@ -50,10 +48,10 @@ def process_results_dataframe(df: pd.DataFrame, hashes: dict, iterations: int) -
     max_cols = [col for col in df.columns if 'EV_' in col]
     evs = np.unique(df[max_cols].values)
 
-    df['Mean'] = df.apply(lambda x: -sum(x[col] if pd.notna(x[col]) else 0 for col in max_cols) / x['Total'], axis=1)
+    df['Mean'] = df.apply(lambda x: -sum(x[col] for col in max_cols) / x['Total'], axis=1)
     df['Std'] = df.apply(
         lambda x: np.sqrt(
-            np.sum(np.power([x[col] + x['Mean'] if pd.notna(x[col]) else 0 for col in max_cols], 2)) / x['Total']
+            np.sum(np.power([x[col] + x['Mean'] if x[col] != 0 else 0 for col in max_cols], 2)) / x['Total']
         ),
         axis=1,
     )
@@ -94,29 +92,32 @@ def display_percentages_tables(percent: pd.DataFrame) -> None:
         )
 
 
-def enrich_player_data(percent: pd.DataFrame, season: int, start: int, xpts: pd.DataFrame) -> tuple:
-    photos = pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/players_raw.csv')[
-        ['first_name', 'second_name', 'photo', 'team']
-    ]
+def enrich_player_data(
+    percent: pd.DataFrame,
+    players: pd.DataFrame,
+    teams: pd.DataFrame,
+    fixtures: pd.DataFrame,
+    start: int,
+    xpts: pd.DataFrame,
+) -> pd.DataFrame:
 
     percent['Team'] = percent.apply(
-        lambda x: photos.loc[photos.first_name + ' ' + photos.second_name == x.Player]['team'].to_numpy()[0], axis=1
+        lambda x: players.loc[players.first_name + ' ' + players.second_name == x.Player]['team'].to_numpy()[0], axis=1
     )
 
     percent = pd.merge(
         percent,
-        pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/teams.csv')[['id', 'short_name']],
+        teams,
         left_on='Team',
         right_on='id',
     ).drop(['Team', 'id'], axis=1)
 
     # Add upcoming fixtures
-    fixtures = pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/fixtures.csv')
     fixtures = fixtures.loc[fixtures.event == start][['team_h', 'team_a']]
     fixtures = (
         pd.merge(
             fixtures,
-            pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/teams.csv')[['id', 'short_name']],
+            teams,
             left_on='team_h',
             right_on='id',
         )
@@ -127,7 +128,7 @@ def enrich_player_data(percent: pd.DataFrame, season: int, start: int, xpts: pd.
     fixtures = (
         pd.merge(
             fixtures,
-            pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/teams.csv')[['id', 'short_name']],
+            teams,
             left_on='team_a',
             right_on='id',
         )
@@ -149,9 +150,7 @@ def enrich_player_data(percent: pd.DataFrame, season: int, start: int, xpts: pd.
     )
 
     # Add xpts data
-    percent = pd.merge(percent, xpts, left_on='Player', right_on='Player')
-
-    return percent, photos
+    return pd.merge(percent, xpts, left_on='Player', right_on='Player')
 
 
 def draw_position_row(  # noqa: PLR0913
@@ -215,10 +214,7 @@ def draw_position_row(  # noqa: PLR0913
         )
 
 
-def display_freehit_visualization(percent: pd.DataFrame, repeats: int, start: int, season: int) -> None:
-    photos = pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/players_raw.csv')[
-        ['first_name', 'second_name', 'photo', 'team']
-    ]
+def display_freehit_visualization(percent: pd.DataFrame, repeats: int, start: int, photos: pd.DataFrame) -> None:
     url = 'https://resources.premierleague.com/premierleague/photos/players/110x140/p{index}.png'
 
     fig, ax = plt.subplots(figsize=(12, 14))
@@ -312,14 +308,9 @@ def run_sensitivity_analysis(  # noqa: PLR0913
     analysis: dict,
     start: int,
     team_id: int,
-    season: int,
-    xpts: pd.DataFrame,
     projection_data: pd.DataFrame,
 ) -> None:
-    if chips['fh_gw'] == 0 and (params['horizon'] > 1 or analysis['iterations'] > 1):
-        st.warning('Should not have more than 1 iteration or longer than 1 gw horizon')
-        return
-    if chips['fh_gw'] == 0 and (params['horizon'] > 1 or analysis['iterations'] > 1):
+    if chips['fh_gw'] == start and (params['horizon'] > 1 or analysis['iterations'] > 1):
         st.warning('Should not have more than 1 iteration or longer than 1 gw horizon')
         return
 
@@ -365,47 +356,39 @@ def run_sensitivity_analysis(  # noqa: PLR0913
         my_bar.progress(progress / analysis['repeats'])
 
     # Load and process results
-    player_names, hashes, df = load_analysis_data(season)
+    hashes, df = load_analysis_data()
+    players, teams, fixtures = get_season_data()
     df, max_cols, evs = process_results_dataframe(df, hashes, analysis['iterations'])
 
-    if chips['fh_gw'] is not None or chips['wc_gw'] is not None:
+    if start in (chips['fh_gw'], chips['wc_gw']):
         # Freehit/Wildcard analysis
-        freehit_teams = pd.DataFrame(
-            zip(*df['Transfer in'].apply(lambda x: write_freehit(x, player_names)), strict=False)
-        ).T
+        freehit_teams = pd.DataFrame([write_freehit(x, players) for x in df['Transfer in']])
 
         # Gather player appearance data
         percent = pd.DataFrame(columns=['Player', 'Position', 'Appearences'])
-        percent['Player'] = np.unique(freehit_teams)
-        player_pos = pd.read_csv(f'data/fpl_official/vaastav/data/{season}-{season % 2000 + 1}/cleaned_players.csv')[
-            ['first_name', 'second_name', 'element_type']
-        ]
+        percent['Player'] = np.unique(freehit_teams.stack())
         percent['Position'] = percent['Player'].apply(
-            lambda x: player_pos.loc[player_pos.first_name + ' ' + player_pos.second_name == x][
-                'element_type'
-            ].to_numpy()[0]
+            lambda x: players.loc[players.first_name + ' ' + players.second_name == x]['Position'].to_numpy()[0]
         )
-        percent['Appearences'] = percent['Player'].apply(lambda x: np.sum(np.sum(freehit_teams == x)))
+        # Experiments in which each player was picked, by distinct team
+        picked = {x: np.sum(freehit_teams == x, axis=1) * df['Total'] for x in percent['Player']}
+        percent['Appearences'] = percent['Player'].apply(lambda x: np.sum(picked[x]))
 
-        percent['Mean'] = percent.apply(
-            lambda x: np.sum(np.sum(freehit_teams == x['Player'], axis=1) * df['Mean']) / x['Appearences'], axis=1
-        )
-        percent['Std'] = percent.apply(
-            lambda x: np.sum(np.sum(freehit_teams == x['Player'], axis=1) * df['Std']) / x['Appearences'], axis=1
-        )
+        percent['Mean'] = percent.apply(lambda x: np.sum(picked[x['Player']] * df['Mean']) / x['Appearences'], axis=1)
+        percent['Std'] = percent.apply(lambda x: np.sum(picked[x['Player']] * df['Std']) / x['Appearences'], axis=1)
 
         display_percentages_tables(percent)
 
         # Enrich and visualize
-        xpts_enriched = pd.merge(xpts, player_names, left_index=True, right_index=True)
-        xpts_enriched['Player'] = xpts_enriched.apply(lambda x: x.first_name + ' ' + x.second_name, axis=1)
+        xpts = pd.merge(projection_data[['fpl_id', f'{start}_Pts']], players, left_on='fpl_id', right_index=True)
+        xpts['Player'] = xpts['first_name'] + ' ' + xpts['second_name']
 
-        percent, _ = enrich_player_data(percent, season, start, xpts_enriched)
-        display_freehit_visualization(percent, analysis['repeats'], start, season)
+        percent = enrich_player_data(percent, players, teams, fixtures, start, xpts[['Player', f'{start}_Pts']])
+        display_freehit_visualization(percent, analysis['repeats'], start, players)
 
     else:
         # Transfer analysis
-        display_transfer_analysis(df, max_cols, evs, player_names)
+        display_transfer_analysis(df, max_cols, evs, players)
 
 
 def write() -> None:
@@ -442,11 +425,6 @@ def write() -> None:
     analysis = get_analysis_parameters()
 
     if st.button('Run Optimization'):
-        with Path('info.json').open() as f:
-            info = json.load(f)
-
-            season = info['season']
-
         with st.spinner('Running Optimization ...'):
             run_sensitivity_analysis(
                 params,
@@ -454,8 +432,6 @@ def write() -> None:
                 analysis,
                 start,
                 st.session_state.fpl_team_id,
-                season,
-                projection_data[[f'GW{start}']],
                 projection_data,
             )
 
@@ -481,8 +457,11 @@ def imscatter(x: float, y: float, image: str, ax=None, zoom: float = 1) -> list:
     if ax is None:
         ax = plt.gca()
 
-    with contextlib.suppress(TypeError):
-        image = plt.imread(image)
+    response = requests.get(image, timeout=10)
+    if not response.ok:
+        # Some players have no photo
+        return []
+    image = plt.imread(io.BytesIO(response.content))
 
     im = OffsetImage(image, zoom=zoom)
     x, y = np.atleast_1d(x, y)

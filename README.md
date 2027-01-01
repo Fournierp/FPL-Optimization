@@ -15,6 +15,39 @@ Install the required packages.
 uv sync
 ```
 
+The app also needs the [CBC](https://github.com/coin-or/Cbc) solver: it runs the `cbc` command to solve each plan.
+
+### Mac install
+
+With [Homebrew](https://brew.sh/):
+
+```{bash}
+brew update
+brew install uv cbc
+uv sync
+```
+
+Homebrew installs the libraries that CBC needs, such as openblas. Check that the solver starts, which prints its version and exits:
+
+```{bash}
+cbc -quit
+```
+
+#### Library not loaded
+
+If `cbc` stops with `Library not loaded` (zlib, metis or openblas), or Homebrew refuses to load it `from untrusted tap coin-or-tools/coinor`, it was installed from that older source. Replace it with Homebrew's own version:
+
+```{bash}
+brew update
+brew untap coin-or-tools/coinor
+brew install cbc
+cbc -quit
+```
+
+`brew untap` lists everything installed from that source and asks before uninstalling it.
+
+In the app, a solver that doesn't start shows up as `The CBC solver did not run`. The reason is a few lines above it in the terminal.
+
 ## Usage Example
 
 **Note:** Prior to running this, one should have downloaded the gameweek prediction data and saved it in folder: *data/fpl_review/SEASON/gameweek/GAMEWEEK*.
@@ -29,6 +62,16 @@ The projections CSV files (e.g., `enriched_expected_points_GW1.csv`) should be p
 - `GW{N}` - Expected points for gameweek N (float, one column per gameweek)
 - `purchase_price` - Player price in millions (float)
 - `selling_price` - Player price in millions (float)
+
+**Sensitivity Analysis columns:**
+
+The Sensitivity Analysis page also needs these columns, which the enriched files have:
+- `fpl_id` - Player id in the official FPL API (integer)
+- `Team` - Team short name (string)
+- `{N}_xMins` - Expected minutes for gameweek N (float, one column per gameweek)
+- `{N}_Pts` - Expected points shown next to each player for gameweek N (float)
+
+Each experiment adds random noise to the `GW{N}` columns, and the noise is larger for players with fewer expected minutes. The page reads the season's players, teams and fixtures from the official FPL API, so it needs no other data files.
 
 **Example:**
 ```csv
