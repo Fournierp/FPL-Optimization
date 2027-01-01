@@ -42,12 +42,13 @@ def randomize(seed: int, projection_df: pd.DataFrame, start: int) -> pd.DataFram
 
     for w in gws:
         noise = (
-            projection_df[f'{w}_Pts']
+            projection_df[f'GW{w}']
             * (92 - projection_df[f'{w}_xMins'])
             / 134
             * rng.standard_normal(size=len(projection_df))
         )
-        projection_df[f'{w}_Pts'] = projection_df[f'{w}_Pts'] + noise
+        # The optimizer reads the GW columns
+        projection_df[f'GW{w}'] = projection_df[f'GW{w}'] + noise
 
     return projection_df
 

@@ -63,6 +63,16 @@ The projections CSV files (e.g., `enriched_expected_points_GW1.csv`) should be p
 - `purchase_price` - Player price in millions (float)
 - `selling_price` - Player price in millions (float)
 
+**Sensitivity Analysis columns:**
+
+The Sensitivity Analysis page also needs these columns, which the enriched files have:
+- `fpl_id` - Player id in the official FPL API (integer)
+- `Team` - Team short name (string)
+- `{N}_xMins` - Expected minutes for gameweek N (float, one column per gameweek)
+- `{N}_Pts` - Expected points shown next to each player for gameweek N (float)
+
+Each experiment adds random noise to the `GW{N}` columns, and the noise is larger for players with fewer expected minutes. The page reads the season's players, teams and fixtures from the official FPL API, so it needs no other data files.
+
 **Example:**
 ```csv
 Name,Position,GW1,GW2,GW3,GW4,purchase_price,selling_price

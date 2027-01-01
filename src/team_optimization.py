@@ -2835,14 +2835,13 @@ class TeamOptimization:
 
         # Reproduce the optimization from scratch
         for r in range(repeats):
-            self.build_model(parameters)
-
             print(f'\n----- Trial {r + 1} -----')
 
             # Apply random noise to the original prediction
-            # (i.e not stacking noise)
+            # (i.e not stacking noise), before the model reads it
             self.data = raw_data.copy()
             self.random_noise(None)
+            self.build_model(parameters)
             # Find optimal solutions
             sa = self.suboptimals(f'sensitivity_analysis_{r}', iterations=iterations)
 
